@@ -1,23 +1,37 @@
-name: Download to Drive
+name: Download many to Drive
 
+# Links come from the "links" box (separated by spaces) or, if it is empty, from links.txt (one per line).
+#
+# Method per link:
+#   http/https : streamed straight into Drive with rclone (no disk limit); falls back to aria2 if that fails
+#   ftp/magnet : aria2 downloads to the runner disk, then rclone moves it to Drive
+#   Dropbox share links are converted to direct-download links automatically.
 on:
   workflow_dispatch:
     inputs:
-      link:
-        description: "Link (http/https) or magnet"
-        required: true
       folder:
         description: "Folder in Google Drive"
         required: true
         default: "Downloads"
+      links:
+        description: "Links separated by spaces (leave empty to use links.txt)"
+        required: false
+        default: ""
 
 jobs:
   download:
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 340
     steps:
+      - name: Get repository files
+        uses: actions/checkout@v4
+
       - name: Install tools
-        run: sudo apt-get update && sudo apt-get install -y aria2 rclone
+        run: |
+          sudo apt-get update && sudo apt-get install -y aria2 curl unzip
+          # official rclone installer (the apt version is too old for the streaming options)
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+          rclone version | head -1
 
       - name: Write rclone config
         env:
@@ -26,14 +40,117 @@ jobs:
           mkdir -p ~/.config/rclone
           printf '%s' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
 
-      - name: Download and upload to Drive
+      - name: Download each link and upload to Drive
         env:
-          LINK: ${{ github.event.inputs.link }}
           FOLDER: ${{ github.event.inputs.folder }}
+          LINKS_INPUT: ${{ github.event.inputs.links }}
         run: |
-          set -e
-          mkdir -p dl
-          aria2c -x 8 -s 8 -k 1M --seed-time=0 --file-allocation=none \
-            --summary-interval=30 -d dl -- "$LINK"
-          rclone move dl "mydrive:$FOLDER" --delete-empty-src-dirs --progress
-          echo "Done."
+          if [ -n "$LINKS_INPUT" ]; then
+            printf '%s' "$LINKS_INPUT" | tr ' ,' '\n\n' > input_links.txt
+            SRC=input_links.txt
+          else
+            SRC=links.txt
+          fi
+          if [ ! -f "$SRC" ]; then echo "No links found ($SRC missing)"; exit 1; fi
+
+          # --- helpers -------------------------------------------------------
+          fetch_stream() {
+            rclone copyurl "$1" "mydrive:$FOLDER" --auto-filename --header-filename \
+              --no-clobber < /dev/null
+          }
+          fetch_disk() {
+            rm -rf dl; mkdir -p dl
+            aria2c -x 8 -s 8 -k 1M --seed-time=0 --file-allocation=none \
+              --console-log-level=warn --summary-interval=0 \
+              --connect-timeout=30 --timeout=60 --max-tries=3 --retry-wait=5 \
+              --lowest-speed-limit=1K --bt-stop-timeout=600 \
+              -d dl -- "$1" < /dev/null \
+            && [ -n "$(ls -A dl)" ] \
+            && rclone move dl "mydrive:$FOLDER" --delete-empty-src-dirs \
+                 --ignore-existing < /dev/null
+          }
+
+          n=0; ok=0; fail=0; failed_items=""
+          : > results.md
+          : > failed_links.txt
+
+          while IFS= read -r line || [ -n "$line" ]; do
+            link="$(printf '%s' "$line" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            case "$link" in ''|'#'*) continue ;; esac
+
+            n=$((n+1))
+            original="$link"
+
+            case "$link" in
+              http://*|https://*|ftp://*|magnet:*) ;;
+              *)
+                echo "[$n] skipped: unsupported link type"
+                fail=$((fail+1)); failed_items="$failed_items $n"
+                echo "| $n | skipped (unsupported link) |" >> results.md
+                echo "$original" >> failed_links.txt
+                continue ;;
+            esac
+
+            # Dropbox share link -> direct download
+            case "$link" in
+              http*://*dropbox.com/*)
+                case "$link" in
+                  *dl=0*) link="${link/dl=0/dl=1}" ;;
+                  *dl=1*) ;;
+                  *\?*)   link="${link}&dl=1" ;;
+                  *)      link="${link}?dl=1" ;;
+                esac ;;
+            esac
+
+            is_http=0
+            case "$link" in http://*|https://*) is_http=1 ;; esac
+
+            success=0; method=""
+            for attempt in 1 2 3; do
+              echo "[$n] attempt $attempt"
+              if [ "$attempt" -eq 1 ] && [ "$is_http" -eq 1 ]; then
+                if fetch_stream "$link"; then success=1; method="stream"; break; fi
+              else
+                if fetch_disk "$link"; then success=1; method="disk"; break; fi
+              fi
+              sleep $((attempt * 10))
+            done
+            rm -rf dl
+
+            if [ "$success" -eq 1 ]; then
+              ok=$((ok+1)); echo "[$n] done ($method)"
+              echo "| $n | done ($method) |" >> results.md
+            else
+              fail=$((fail+1)); failed_items="$failed_items $n"; echo "[$n] FAILED"
+              echo "| $n | FAILED |" >> results.md
+              echo "$original" >> failed_links.txt
+            fi
+          done < "$SRC"
+
+          {
+            echo "## Summary"
+            echo "Total: $n, succeeded: $ok, failed: $fail"
+            echo ""
+            echo "| # | Result |"
+            echo "|---|---|"
+            cat results.md
+            if [ "$fail" -gt 0 ]; then
+              echo ""
+              echo "The failed links are saved in the run's artifact **failed-links** so you can re-run only them."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "-----"
+          echo "Total: $n, succeeded: $ok, failed: $fail"
+          if [ "$fail" -gt 0 ]; then
+            echo "Failed item numbers:$failed_items"
+            exit 1
+          fi
+
+      - name: Save failed links
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-links
+          path: failed_links.txt
+          if-no-files-found: ignore
