@@ -4,9 +4,12 @@ name: Download many to Drive
 #
 # Method per link:
 #   Google Drive file link : copied inside Google (rclone backend copyid), nothing is downloaded to the runner
-#   http/https : streamed straight into Drive with rclone (no disk limit); falls back to aria2 if that fails
-#   ftp/magnet : aria2 downloads to the runner disk, then rclone moves it to Drive
+#   Web page (HTML)        : the page is scanned for direct file links (see "extensions"), and each file is downloaded
+#   http/https file        : streamed straight into Drive with rclone (no disk limit); falls back to aria2 if that fails
+#   ftp/magnet             : aria2 downloads to the runner disk, then rclone moves it to Drive
 #   Dropbox share links are converted to direct-download links automatically.
+#
+# Not supported (and not attempted): captcha, login, paywall, wait-timers, JavaScript-only pages.
 on:
   workflow_dispatch:
     inputs:
@@ -18,6 +21,14 @@ on:
         description: "Links separated by spaces (leave empty to use links.txt)"
         required: false
         default: ""
+      extensions:
+        description: "For web pages: file types to take from the page (comma separated)"
+        required: false
+        default: "pdf,zip,rar,7z,epub,mobi,azw3,doc,docx,xls,xlsx,ppt,pptx,txt,csv,jpg,jpeg,png,gif,webp"
+      max_files:
+        description: "For web pages: maximum number of files per page"
+        required: false
+        default: "25"
 
 jobs:
   download:
@@ -45,6 +56,8 @@ jobs:
         env:
           FOLDER: ${{ github.event.inputs.folder }}
           LINKS_INPUT: ${{ github.event.inputs.links }}
+          EXTS: ${{ github.event.inputs.extensions }}
+          MAX_FILES: ${{ github.event.inputs.max_files }}
         run: |
           if [ -n "$LINKS_INPUT" ]; then
             printf '%s' "$LINKS_INPUT" | tr ' ,' '\n\n' > input_links.txt
@@ -53,8 +66,84 @@ jobs:
             SRC=links.txt
           fi
           if [ ! -f "$SRC" ]; then echo "No links found ($SRC missing)"; exit 1; fi
+          case "$MAX_FILES" in ''|*[!0-9]*) MAX_FILES=25 ;; esac
+          [ -n "$EXTS" ] || EXTS="pdf,zip,rar,7z,epub,mobi,azw3,doc,docx,xls,xlsx,ppt,pptx,txt,csv,jpg,jpeg,png,gif,webp"
 
-          # --- helpers -------------------------------------------------------
+          # --- helper: scan a web page for direct file links ------------------
+          cat > page_links.py <<'PY'
+          import ipaddress, os, socket, sys, urllib.parse, urllib.request
+          from html.parser import HTMLParser
+
+          url = sys.argv[1]
+          exts = {e.strip().lower().lstrip(".") for e in sys.argv[2].split(",") if e.strip()}
+          maxn = int(sys.argv[3])
+          HEADERS = {"User-Agent": "cloud-to-drive/1.0"}
+
+
+          def is_public(u):
+              if os.environ.get("ALLOW_PRIVATE_HOSTS"):  # used only by tests
+                  return True
+              host = urllib.parse.urlparse(u).hostname
+              if not host:
+                  return False
+              try:
+                  for info in socket.getaddrinfo(host, None):
+                      ip = ipaddress.ip_address(info[4][0])
+                      if (ip.is_private or ip.is_loopback or ip.is_link_local
+                              or ip.is_reserved or ip.is_multicast):
+                          return False
+              except socket.gaierror:
+                  return False
+              return True
+
+
+          try:
+              resp = urllib.request.urlopen(urllib.request.Request(url, headers=HEADERS), timeout=30)
+          except Exception:
+              print("KIND=file")  # let the normal download path report the real error
+              sys.exit(0)
+
+          ctype = (resp.headers.get("Content-Type") or "").lower()
+          if "html" not in ctype:
+              print("KIND=file")
+              sys.exit(0)
+
+          body = resp.read(5_000_000).decode(resp.headers.get_content_charset() or "utf-8", "replace")
+          base = resp.geturl()
+
+
+          class Links(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.hrefs = []
+
+              def handle_starttag(self, tag, attrs):
+                  d = dict(attrs)
+                  if tag == "a" and d.get("href"):
+                      self.hrefs.append(d["href"])
+
+
+          p = Links()
+          p.feed(body)
+
+          found = []
+          for h in p.hrefs:
+              full = urllib.parse.urljoin(base, h.strip()).split("#")[0]
+              pu = urllib.parse.urlparse(full)
+              if pu.scheme not in ("http", "https"):
+                  continue
+              ext = os.path.splitext(urllib.parse.unquote(pu.path))[1].lower().lstrip(".")
+              if ext in exts and full not in found and is_public(full):
+                  found.append(full)
+
+          print("KIND=page")
+          for u in found[:maxn]:
+              print(u)
+          if len(found) > maxn:
+              print("#MORE=%d" % (len(found) - maxn))
+          PY
+
+          # --- helpers: the download methods ----------------------------------
           fetch_stream() {
             rclone copyurl "$1" "mydrive:$FOLDER" --auto-filename --header-filename \
               --no-clobber < /dev/null
@@ -74,10 +163,36 @@ jobs:
           fetch_gdrive() {
             rclone backend copyid mydrive: "$1" "mydrive:$FOLDER/" < /dev/null
           }
+          # attempt_loop KIND ARG   (KIND = gdrive | http | disk). Sets METHOD.
+          attempt_loop() {
+            local kind="$1" arg="$2" attempt
+            for attempt in 1 2 3; do
+              echo "   attempt $attempt"
+              case "$kind" in
+                gdrive) if fetch_gdrive "$arg"; then METHOD="google copy"; return 0; fi ;;
+                http)
+                  if [ "$attempt" -eq 1 ]; then
+                    if fetch_stream "$arg"; then METHOD="stream"; return 0; fi
+                  else
+                    if fetch_disk "$arg"; then METHOD="disk"; return 0; fi
+                  fi ;;
+                disk) if fetch_disk "$arg"; then METHOD="disk"; return 0; fi ;;
+              esac
+              sleep $((attempt * 10))
+            done
+            return 1
+          }
 
           n=0; ok=0; fail=0; failed_items=""
           : > results.md
           : > failed_links.txt
+          METHOD=""
+
+          record_fail() {  # $1 = result text, $2 = link to save
+            fail=$((fail+1)); failed_items="$failed_items $n"
+            echo "| $n | $1 |" >> results.md
+            echo "$2" >> failed_links.txt
+          }
 
           while IFS= read -r line || [ -n "$line" ]; do
             link="$(printf '%s' "$line" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
@@ -85,38 +200,33 @@ jobs:
 
             n=$((n+1))
             original="$link"
+            echo "[$n] $link"
 
             case "$link" in
               http://*|https://*|ftp://*|magnet:*) ;;
               *)
                 echo "[$n] skipped: unsupported link type"
-                fail=$((fail+1)); failed_items="$failed_items $n"
-                echo "| $n | skipped (unsupported link) |" >> results.md
-                echo "$original" >> failed_links.txt
+                record_fail "skipped (unsupported link)" "$original"
                 continue ;;
             esac
 
             # Google Drive link -> file ID
-            is_gdrive=0; gid=""
+            kind=""; gid=""
             case "$link" in
               *drive.google.com/drive/*folders/*)
                 echo "[$n] skipped: Google Drive folders are not supported"
-                fail=$((fail+1)); failed_items="$failed_items $n"
-                echo "| $n | skipped (Google Drive folder, not supported) |" >> results.md
-                echo "$original" >> failed_links.txt
+                record_fail "skipped (Google Drive folder, not supported)" "$original"
                 continue ;;
               *drive.google.com/file/d/*)
-                is_gdrive=1
+                kind="gdrive"
                 gid="$(printf '%s' "$link" | sed -n 's#.*drive\.google\.com/file/d/\([A-Za-z0-9_-]*\).*#\1#p')" ;;
               *drive.google.com/open\?*|*drive.google.com/uc\?*)
-                is_gdrive=1
+                kind="gdrive"
                 gid="$(printf '%s' "$link" | sed -n 's#.*[?&]id=\([A-Za-z0-9_-]*\).*#\1#p')" ;;
             esac
-            if [ "$is_gdrive" -eq 1 ] && [ -z "$gid" ]; then
+            if [ "$kind" = "gdrive" ] && [ -z "$gid" ]; then
               echo "[$n] skipped: could not read the Google Drive file ID"
-              fail=$((fail+1)); failed_items="$failed_items $n"
-              echo "| $n | skipped (Google Drive link not understood) |" >> results.md
-              echo "$original" >> failed_links.txt
+              record_fail "skipped (Google Drive link not understood)" "$original"
               continue
             fi
 
@@ -131,31 +241,60 @@ jobs:
                 esac ;;
             esac
 
-            is_http=0
-            case "$link" in http://*|https://*) is_http=1 ;; esac
-
-            success=0; method=""
-            for attempt in 1 2 3; do
-              echo "[$n] attempt $attempt"
-              if [ "$is_gdrive" -eq 1 ]; then
-                if fetch_gdrive "$gid"; then success=1; method="google copy"; break; fi
-              elif [ "$attempt" -eq 1 ] && [ "$is_http" -eq 1 ]; then
-                if fetch_stream "$link"; then success=1; method="stream"; break; fi
-              else
-                if fetch_disk "$link"; then success=1; method="disk"; break; fi
-              fi
-              sleep $((attempt * 10))
-            done
-            rm -rf dl
-
-            if [ "$success" -eq 1 ]; then
-              ok=$((ok+1)); echo "[$n] done ($method)"
-              echo "| $n | done ($method) |" >> results.md
-            else
-              fail=$((fail+1)); failed_items="$failed_items $n"; echo "[$n] FAILED"
-              echo "| $n | FAILED |" >> results.md
-              echo "$original" >> failed_links.txt
+            if [ -z "$kind" ]; then
+              case "$link" in http://*|https://*) kind="http" ;; *) kind="disk" ;; esac
             fi
+
+            # Is it a web page instead of a file?
+            page=0
+            if [ "$kind" = "http" ]; then
+              page_out="$(python3 page_links.py "$link" "$EXTS" "$MAX_FILES" 2>/dev/null)" || page_out="KIND=file"
+              if [ "$(printf '%s\n' "$page_out" | head -1)" = "KIND=page" ]; then
+                page=1
+                printf '%s\n' "$page_out" | tail -n +2 > page_urls.txt
+              fi
+            fi
+
+            if [ "$page" -eq 1 ]; then
+              files="$(grep -vc '^#' page_urls.txt || true)"
+              more="$(sed -n 's/^#MORE=//p' page_urls.txt)"
+              if [ "${files:-0}" -eq 0 ]; then
+                echo "[$n] FAILED: no direct file links found on the page (it may need JavaScript, login or a captcha)"
+                record_fail "FAILED (page has no direct file links)" "$original"
+                continue
+              fi
+              echo "[$n] page: found $files file(s)${more:+, $more more were skipped (max_files)}"
+              pok=0; pfail=0
+              while IFS= read -r sub; do
+                case "$sub" in ''|'#'*) continue ;; esac
+                echo "   file: $sub"
+                if attempt_loop http "$sub"; then
+                  pok=$((pok+1))
+                else
+                  pfail=$((pfail+1)); echo "$sub" >> failed_links.txt
+                fi
+                rm -rf dl
+              done < page_urls.txt
+              if [ "$pfail" -eq 0 ]; then
+                ok=$((ok+1)); echo "[$n] done (page: $pok/$files files)"
+                echo "| $n | done (page: $pok/$files files${more:+, $more skipped}) |" >> results.md
+              else
+                fail=$((fail+1)); failed_items="$failed_items $n"
+                echo "[$n] FAILED (page: $pok/$files files succeeded)"
+                echo "| $n | FAILED (page: $pok/$files files) |" >> results.md
+              fi
+              continue
+            fi
+
+            arg="$link"; [ "$kind" = "gdrive" ] && arg="$gid"
+            if attempt_loop "$kind" "$arg"; then
+              ok=$((ok+1)); echo "[$n] done ($METHOD)"
+              echo "| $n | done ($METHOD) |" >> results.md
+            else
+              echo "[$n] FAILED"
+              record_fail "FAILED" "$original"
+            fi
+            rm -rf dl
           done < "$SRC"
 
           {
