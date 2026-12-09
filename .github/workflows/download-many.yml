@@ -1,15 +1,5 @@
 name: Download many to Drive
 
-# Links come from the "links" box (separated by spaces) or, if it is empty, from links.txt (one per line).
-#
-# Method per link:
-#   Google Drive file link : copied inside Google (rclone backend copyid), nothing is downloaded to the runner
-#   Web page (HTML)        : the page is scanned for direct file links (see "extensions"), and each file is downloaded
-#   http/https file        : streamed straight into Drive with rclone (no disk limit); falls back to aria2 if that fails
-#   ftp/magnet             : aria2 downloads to the runner disk, then rclone moves it to Drive
-#   Dropbox share links are converted to direct-download links automatically.
-#
-# Not supported (and not attempted): captcha, login, paywall, wait-timers, JavaScript-only pages.
 on:
   workflow_dispatch:
     inputs:
@@ -38,10 +28,15 @@ jobs:
       - name: Get repository files
         uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Install tools
         run: |
-          sudo apt-get update && sudo apt-get install -y aria2 curl unzip
-          # official rclone installer (the apt version is too old for the streaming options)
+          sudo apt-get update && sudo apt-get install -y aria2 curl unzip ffmpeg
+          python3 -m venv "$RUNNER_TEMP/yt-env"
+          "$RUNNER_TEMP/yt-env/bin/pip" install "yt-dlp[default]"
           curl -fsSL https://rclone.org/install.sh | sudo bash
           rclone version | head -1
 
@@ -69,7 +64,6 @@ jobs:
           case "$MAX_FILES" in ''|*[!0-9]*) MAX_FILES=25 ;; esac
           [ -n "$EXTS" ] || EXTS="pdf,zip,rar,7z,epub,mobi,azw3,doc,docx,xls,xlsx,ppt,pptx,txt,csv,jpg,jpeg,png,gif,webp"
 
-          # --- helper: scan a web page for direct file links ------------------
           cat > page_links.py <<'PY'
           import ipaddress, os, socket, sys, urllib.parse, urllib.request
           from html.parser import HTMLParser
@@ -79,9 +73,8 @@ jobs:
           maxn = int(sys.argv[3])
           HEADERS = {"User-Agent": "cloud-to-drive/1.0"}
 
-
           def is_public(u):
-              if os.environ.get("ALLOW_PRIVATE_HOSTS"):  # used only by tests
+              if os.environ.get("ALLOW_PRIVATE_HOSTS"):
                   return True
               host = urllib.parse.urlparse(u).hostname
               if not host:
@@ -96,11 +89,10 @@ jobs:
                   return False
               return True
 
-
           try:
               resp = urllib.request.urlopen(urllib.request.Request(url, headers=HEADERS), timeout=30)
           except Exception:
-              print("KIND=file")  # let the normal download path report the real error
+              print("KIND=file")
               sys.exit(0)
 
           ctype = (resp.headers.get("Content-Type") or "").lower()
@@ -110,7 +102,6 @@ jobs:
 
           body = resp.read(5_000_000).decode(resp.headers.get_content_charset() or "utf-8", "replace")
           base = resp.geturl()
-
 
           class Links(HTMLParser):
               def __init__(self):
@@ -122,10 +113,8 @@ jobs:
                   if tag == "a" and d.get("href"):
                       self.hrefs.append(d["href"])
 
-
           p = Links()
           p.feed(body)
-
           found = []
           for h in p.hrefs:
               full = urllib.parse.urljoin(base, h.strip()).split("#")[0]
@@ -143,11 +132,11 @@ jobs:
               print("#MORE=%d" % (len(found) - maxn))
           PY
 
-          # --- helpers: the download methods ----------------------------------
           fetch_stream() {
             rclone copyurl "$1" "mydrive:$FOLDER" --auto-filename --header-filename \
               --no-clobber < /dev/null
           }
+
           fetch_disk() {
             rm -rf dl; mkdir -p dl
             aria2c -x 8 -s 8 -k 1M --seed-time=0 --file-allocation=none \
@@ -159,11 +148,11 @@ jobs:
             && rclone move dl "mydrive:$FOLDER" --delete-empty-src-dirs \
                  --ignore-existing < /dev/null
           }
-          # Copy a Google Drive file (by its ID) into the target folder, inside Google's servers.
+
           fetch_gdrive() {
             rclone backend copyid mydrive: "$1" "mydrive:$FOLDER/" < /dev/null
           }
-          # attempt_loop KIND ARG   (KIND = gdrive | http | disk). Sets METHOD.
+
           attempt_loop() {
             local kind="$1" arg="$2" attempt
             for attempt in 1 2 3; do
@@ -188,7 +177,7 @@ jobs:
           : > failed_links.txt
           METHOD=""
 
-          record_fail() {  # $1 = result text, $2 = link to save
+          record_fail() {
             fail=$((fail+1)); failed_items="$failed_items $n"
             echo "| $n | $1 |" >> results.md
             echo "$2" >> failed_links.txt
@@ -208,6 +197,28 @@ jobs:
                 echo "[$n] skipped: unsupported link type"
                 record_fail "skipped (unsupported link)" "$original"
                 continue ;;
+            esac
+
+            # Download YouTube links before checking for ordinary web pages.
+            case "${link,,}" in
+              http://*|https://*)
+                host="${link#*://}"; host="${host%%[/?#]*}"; host="${host,,}"
+                case "$host" in
+                  youtube.com|*.youtube.com|youtu.be|youtube-nocookie.com|*.youtube-nocookie.com)
+                    work="$(mktemp -d)"
+                    if "$RUNNER_TEMP/yt-env/bin/yt-dlp" --js-runtimes node --no-playlist \
+                      --playlist-end 50 --abort-on-error --retries 5 --fragment-retries 5 \
+                      -P "$work" -o '%(title).120B [%(id)s].%(ext)s' -- "$link" </dev/null \
+                      && [ -n "$(ls -A "$work")" ] \
+                      && rclone move "$work" "mydrive:$FOLDER" --ignore-existing </dev/null; then
+                      ok=$((ok+1))
+                      echo "| $n | done (YouTube) |" >> results.md
+                    else
+                      record_fail "FAILED (YouTube download or Drive upload)" "$original"
+                    fi
+                    rm -rf -- "$work"
+                    continue ;;
+                esac ;;
             esac
 
             # Google Drive link -> file ID
@@ -236,8 +247,8 @@ jobs:
                 case "$link" in
                   *dl=0*) link="${link/dl=0/dl=1}" ;;
                   *dl=1*) ;;
-                  *\?*)   link="${link}&dl=1" ;;
-                  *)      link="${link}?dl=1" ;;
+                  *\?*) link="${link}&dl=1" ;;
+                  *) link="${link}?dl=1" ;;
                 esac ;;
             esac
 
@@ -245,7 +256,6 @@ jobs:
               case "$link" in http://*|https://*) kind="http" ;; *) kind="disk" ;; esac
             fi
 
-            # Is it a web page instead of a file?
             page=0
             if [ "$kind" = "http" ]; then
               page_out="$(python3 page_links.py "$link" "$EXTS" "$MAX_FILES" 2>/dev/null)" || page_out="KIND=file"
@@ -259,7 +269,7 @@ jobs:
               files="$(grep -vc '^#' page_urls.txt || true)"
               more="$(sed -n 's/^#MORE=//p' page_urls.txt)"
               if [ "${files:-0}" -eq 0 ]; then
-                echo "[$n] FAILED: no direct file links found on the page (it may need JavaScript, login or a captcha)"
+                echo "[$n] FAILED: no direct file links found on the page"
                 record_fail "FAILED (page has no direct file links)" "$original"
                 continue
               fi
