@@ -3,6 +3,7 @@ name: Download many to Drive
 # Links come from the "links" box (separated by spaces) or, if it is empty, from links.txt (one per line).
 #
 # Method per link:
+#   Google Drive file link : copied inside Google (rclone backend copyid), nothing is downloaded to the runner
 #   http/https : streamed straight into Drive with rclone (no disk limit); falls back to aria2 if that fails
 #   ftp/magnet : aria2 downloads to the runner disk, then rclone moves it to Drive
 #   Dropbox share links are converted to direct-download links automatically.
@@ -69,6 +70,10 @@ jobs:
             && rclone move dl "mydrive:$FOLDER" --delete-empty-src-dirs \
                  --ignore-existing < /dev/null
           }
+          # Copy a Google Drive file (by its ID) into the target folder, inside Google's servers.
+          fetch_gdrive() {
+            rclone backend copyid mydrive: "$1" "mydrive:$FOLDER/" < /dev/null
+          }
 
           n=0; ok=0; fail=0; failed_items=""
           : > results.md
@@ -91,6 +96,30 @@ jobs:
                 continue ;;
             esac
 
+            # Google Drive link -> file ID
+            is_gdrive=0; gid=""
+            case "$link" in
+              *drive.google.com/drive/*folders/*)
+                echo "[$n] skipped: Google Drive folders are not supported"
+                fail=$((fail+1)); failed_items="$failed_items $n"
+                echo "| $n | skipped (Google Drive folder, not supported) |" >> results.md
+                echo "$original" >> failed_links.txt
+                continue ;;
+              *drive.google.com/file/d/*)
+                is_gdrive=1
+                gid="$(printf '%s' "$link" | sed -n 's#.*drive\.google\.com/file/d/\([A-Za-z0-9_-]*\).*#\1#p')" ;;
+              *drive.google.com/open\?*|*drive.google.com/uc\?*)
+                is_gdrive=1
+                gid="$(printf '%s' "$link" | sed -n 's#.*[?&]id=\([A-Za-z0-9_-]*\).*#\1#p')" ;;
+            esac
+            if [ "$is_gdrive" -eq 1 ] && [ -z "$gid" ]; then
+              echo "[$n] skipped: could not read the Google Drive file ID"
+              fail=$((fail+1)); failed_items="$failed_items $n"
+              echo "| $n | skipped (Google Drive link not understood) |" >> results.md
+              echo "$original" >> failed_links.txt
+              continue
+            fi
+
             # Dropbox share link -> direct download
             case "$link" in
               http*://*dropbox.com/*)
@@ -108,7 +137,9 @@ jobs:
             success=0; method=""
             for attempt in 1 2 3; do
               echo "[$n] attempt $attempt"
-              if [ "$attempt" -eq 1 ] && [ "$is_http" -eq 1 ]; then
+              if [ "$is_gdrive" -eq 1 ]; then
+                if fetch_gdrive "$gid"; then success=1; method="google copy"; break; fi
+              elif [ "$attempt" -eq 1 ] && [ "$is_http" -eq 1 ]; then
                 if fetch_stream "$link"; then success=1; method="stream"; break; fi
               else
                 if fetch_disk "$link"; then success=1; method="disk"; break; fi
